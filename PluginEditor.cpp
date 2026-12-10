@@ -1,17 +1,17 @@
 // Brecht Bleed editor, in the Brecht house style: a dark, machined graphite panel where colour is kept for things
-// that carry signal (the orb, lit knob ticks, the output spectrum and the LEDs). Everything is drawn in code.
+// that carry signal (lit knob ticks, the output spectrum and the LEDs). Everything is drawn in code.
 //
 // Layout (design size 900 x 580, scaled to the window):
-//   top bar (52)     wordmark + descriptor on the left, toggle pills on the right
+//   top bar (52)     logo on the left; pills on the right: quality, hysteresis, hot, cyber, spread, auto gain, bypass
 //   body             left column: SATURATE (hero) over MODEL / NOISE / BLEND
-//                    centre:      the tape orb in a recessed well, the spectrum display under it
+//                    centre:      the spectrum, filling a recessed glass well from the top bar to the footer
 //                    right column: WOW over FLUTTER / FAILURE / OUTPUT
 //   footer (32)      version on the left, live meters on the right
 //
-// Performance: the panel artwork is painted once into a cached image, the orb and spectrum repaint only when
-// what they show changes, and the spectrum stops analysing once the audio has stopped and its curves have
-// fallen to the floor.
+// Performance: the panel artwork is painted once into a cached image, the spectrum repaints only while there
+// is something to show, and it stops analysing once the audio has stopped and its curves have fallen to the floor.
 #include "PluginEditor.h"
+#include <BinaryData.h>
 #include <juce_dsp/juce_dsp.h>
 
 namespace
@@ -142,112 +142,22 @@ public:
 };
 
 // ---------------------------------------------------------------------------------------------
-// The orb: a glowing tape spool. Glow follows the output level, the size breathes with the wow, and the
-// three rings light with flutter (inner), wow (middle) and failure (outer). Colour follows Saturate:
-// cool teal/blue when clean, warm magenta/amber when driven.
+// The signal palette: cool teal/blue when clean, warm magenta/amber when driven (it follows Saturate).
+// Used for the output spectrum, the one place where colour carries the signal.
 // ---------------------------------------------------------------------------------------------
-class Orb : public juce::Component
+juce::Colour lerpHsb (juce::Colour a, juce::Colour b, float t)
 {
-public:
-    // The shared signal palette. Other components call these instead of copying colours.
-    static juce::Colour lerpHsb (juce::Colour a, juce::Colour b, float t)
-    {
-        float ha = a.getHue(), hb = b.getHue();
-        if (std::abs (hb - ha) > 0.5f) // take the short way round the hue circle
-            (hb > ha ? ha : hb) += 1.0f;
-        float h = ha + (hb - ha) * t;
-        h -= std::floor (h);
-        return juce::Colour::fromHSV (h, a.getSaturation() + (b.getSaturation() - a.getSaturation()) * t,
-                                      a.getBrightness() + (b.getBrightness() - a.getBrightness()) * t, 1.0f);
-    }
-    static juce::Colour innerColour (float t) { return lerpHsb (juce::Colour (0xffff3d7f), juce::Colour (0xff00e5c3), t); }
-    static juce::Colour outerColour (float t) { return lerpHsb (juce::Colour (0xffffb347), juce::Colour (0xff2f7bff), t); }
+    float ha = a.getHue(), hb = b.getHue();
+    if (std::abs (hb - ha) > 0.5f) // take the short way round the hue circle
+        (hb > ha ? ha : hb) += 1.0f;
+    float h = ha + (hb - ha) * t;
+    h -= std::floor (h);
+    return juce::Colour::fromHSV (h, a.getSaturation() + (b.getSaturation() - a.getSaturation()) * t,
+                                  a.getBrightness() + (b.getBrightness() - a.getBrightness()) * t, 1.0f);
+}
+juce::Colour innerColour (float t) { return lerpHsb (juce::Colour (0xffff3d7f), juce::Colour (0xff00e5c3), t); }
+juce::Colour outerColour (float t) { return lerpHsb (juce::Colour (0xffffb347), juce::Colour (0xff2f7bff), t); }
 
-    struct State
-    {
-        float level = 0.0f;                    // output level, 0..1
-        float second = 0.0f;                   // wow deflection, breathes the size
-        float rings[3] = { 0.0f, 0.0f, 0.0f }; // flutter, wow, failure
-        float colourT = 0.5f;                  // 0 warm .. 1 cool
-        juce::String value, model;
-    };
-
-    // Repaints only if something moved enough to see.
-    void show (const State& s)
-    {
-        auto moved = [] (float a, float b) { return std::abs (a - b) > 1.0e-3f; };
-        if (! moved (s.level, st.level) && ! moved (s.second, st.second) && ! moved (s.colourT, st.colourT)
-            && ! moved (s.rings[0], st.rings[0]) && ! moved (s.rings[1], st.rings[1]) && ! moved (s.rings[2], st.rings[2])
-            && s.value == st.value && s.model == st.model)
-            return;
-        st = s;
-        repaint();
-    }
-
-    void paint (juce::Graphics& g) override
-    {
-        const auto b = getLocalBounds().toFloat();
-        juce::Graphics::ScopedSaveState ss (g);
-        juce::Path clip;
-        clip.addRoundedRectangle (b.reduced (2.0f), 22.0f);
-        g.reduceClipRegion (clip);
-
-        const float r = 0.36f * juce::jmin (b.getWidth(), b.getHeight());
-        const juce::Point<float> c (b.getCentreX(), b.getCentreY() - 6.0f);
-        const float glow = 0.35f + 0.65f * st.level;
-        const auto inner = innerColour (st.colourT), outer = outerColour (st.colourT);
-        auto disc = [&] (float rr) { return juce::Rectangle<float> (c.x - rr, c.y - rr, rr * 2.0f, rr * 2.0f); };
-
-        for (int i = 6; i >= 1; --i) // bloom
-        {
-            g.setColour (outer.withAlpha (0.09f * glow * (float) (7 - i) / 6.0f));
-            g.fillEllipse (disc (r * (1.0f + 0.07f * (float) i)));
-        }
-
-        g.setColour (juce::Colour (0xff0b0d10)); // surround
-        g.fillEllipse (disc (1.08f * r));
-
-        const float bri = 0.55f + 0.45f * glow; // the tape pack
-        const float cr = r * (1.0f + 0.025f * st.second);
-        g.setGradientFill (juce::ColourGradient (inner.withMultipliedBrightness (bri), c.x, c.y,
-                                                 outer.withMultipliedBrightness (bri), c.x + cr, c.y, true));
-        g.fillEllipse (disc (cr));
-
-        const float ringAt[3] = { 0.52f, 0.68f, 0.84f };
-        for (int k = 0; k < 3; ++k)
-        {
-            g.setColour (juce::Colours::white.withAlpha (juce::jlimit (0.0f, 1.0f, 0.08f + 0.5f * st.rings[k] * glow)));
-            g.drawEllipse (disc (ringAt[k] * cr), 1.5f);
-        }
-
-        g.setGradientFill (juce::ColourGradient (juce::Colours::white.withAlpha (0.16f), c.x, c.y - cr,
-                                                 juce::Colours::transparentWhite, c.x, c.y, false));
-        g.fillEllipse (disc (cr)); // sheen
-
-        const float hr = 0.34f * r; // hub with the main value
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0xff3a3f47), c.x - hr, c.y - hr,
-                                                 juce::Colour (0xff111316), c.x + hr, c.y + hr, false));
-        g.fillEllipse (disc (hr));
-        g.setColour (juce::Colours::white.withAlpha (0.9f));
-        g.setFont (font (15.0f, true));
-        g.drawText (st.value, juce::Rectangle<float> (c.x - hr, c.y - 13.0f, hr * 2.0f, 18.0f), juce::Justification::centred);
-        g.setColour (juce::Colours::white.withAlpha (0.45f));
-        g.setFont (font (9.5f));
-        g.drawText ("D R I V E", juce::Rectangle<float> (c.x - hr, c.y + 5.0f, hr * 2.0f, 12.0f), juce::Justification::centred);
-
-        // one caption per corner
-        g.setColour (pal::caption);
-        g.setFont (font (10.0f));
-        const auto inside = b.reduced (18.0f, 12.0f);
-        g.drawText ("TAPE MOTION", inside, juce::Justification::topLeft);
-        g.drawText (st.model.toUpperCase(), inside, juce::Justification::topRight);
-        g.drawText ("RINGS  FLUTTER / WOW / FAILURE", inside, juce::Justification::bottomLeft);
-        g.drawText ("GLOW  OUTPUT", inside, juce::Justification::bottomRight);
-    }
-
-private:
-    State st;
-};
 
 // ---------------------------------------------------------------------------------------------
 // Glowing spectrum: the input as a grey silhouette, the output as a coloured glowing curve, with dotted
@@ -268,10 +178,25 @@ public:
 
     void setModel (const tape::Model& m)
     {
+        modelName = juce::String (m.name).toUpperCase();
         hp = m.hp;
         lp = m.lp;
         bump = m.bumpHz;
         repaint();
+    }
+
+    // The tape's three motions (wow, flutter, failure), each 0..1, shown as small lit bars under the header.
+    void setMotion (float wow, float flutter, float failure)
+    {
+        const float v[3] = { wow, flutter, failure };
+        bool moved = false;
+        for (int i = 0; i < 3; ++i)
+        {
+            moved = moved || std::abs (v[i] - motion[(size_t) i]) > 1.0e-3f;
+            motion[(size_t) i] = v[i];
+        }
+        if (moved)
+            repaint (motionStrip (getLocalBounds().toFloat()).getSmallestIntegerContainer());
     }
 
     void setColourT (float t)
@@ -331,37 +256,35 @@ public:
         const auto r = getLocalBounds().toFloat();
         juce::Graphics::ScopedSaveState ss (g);
         juce::Path clip;
-        clip.addRoundedRectangle (r, 16.0f);
+        clip.addRoundedRectangle (r, 19.0f);
         g.reduceClipRegion (clip);
 
         g.setGradientFill (juce::ColourGradient (pal::glassTop, 0.0f, r.getY(), pal::glassBottom, 0.0f, r.getBottom(), false));
         g.fillRect (r);
 
-        const float top = r.getY() + 26.0f;
+        // the plot: a header strip above it for the model and the legend, a frequency axis below it
+        const float padX = 16.0f, headH = titleH + motionH + 6.0f, axisH = 26.0f;
+        const float top = r.getY() + headH, bottom = r.getBottom() - axisH;
+        const auto plot = juce::Rectangle<float> (r.getX(), top, r.getWidth(), bottom - top);
         auto xOf = [&] (float f) { return r.getX() + r.getWidth() * std::log (f / loHz) / std::log (hiHz / loHz); };
-        auto yOf = [&] (float db) { return top + (0.0f - db) / -floorDb * (r.getBottom() - top); };
+        auto yOf = [&] (float db) { return top + (0.0f - db) / -floorDb * (bottom - top); };
 
-        // grid
-        g.setColour (juce::Colour (0x10ffffff));
+        // grid: octave-ish verticals and a level line every 20 dB
+        g.setColour (juce::Colour (0x0fffffff));
         for (float f : { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f })
-            g.fillRect (xOf (f), r.getY(), 1.0f, r.getHeight());
-        for (float db : { -30.0f, -60.0f })
+            g.fillRect (xOf (f), top, 1.0f, bottom - top);
+        for (float db : { -20.0f, -40.0f, -60.0f, -80.0f })
             g.fillRect (r.getX(), yOf (db), r.getWidth(), 1.0f);
-        g.setColour (juce::Colour (0x55ffffff));
-        g.setFont (font (10.0f));
-        g.drawText ("20", juce::Rectangle<float> (r.getX() + 8.0f, r.getY() + 6.0f, 40.0f, 12.0f), juce::Justification::centredLeft);
-        for (auto [f, label] : { std::pair<float, const char*> { 100.0f, "100" }, { 1000.0f, "1k" }, { 10000.0f, "10k" } })
-            g.drawText (label, juce::Rectangle<float> (xOf (f) - 20.0f, r.getY() + 6.0f, 40.0f, 12.0f), juce::Justification::centred);
 
         // curves
         juce::Path inClosed, outOpen, outClosed;
-        buildPath (shownIn, r, top, nullptr, &inClosed);
-        buildPath (shownOut, r, top, &outOpen, &outClosed);
+        buildPath (shownIn, r, top, bottom, nullptr, &inClosed);
+        buildPath (shownOut, r, top, bottom, &outOpen, &outClosed);
 
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0x40c8ced8), 0.0f, top, juce::Colour (0x08c8ced8), 0.0f, r.getBottom(), false));
+        g.setGradientFill (juce::ColourGradient (juce::Colour (0x40c8ced8), 0.0f, top, juce::Colour (0x06c8ced8), 0.0f, bottom, false));
         g.fillPath (inClosed);
 
-        const auto inner = Orb::innerColour (colourT), outer = Orb::outerColour (colourT);
+        const auto inner = innerColour (colourT), outer = outerColour (colourT);
         auto band = [&] (float alpha)
         {
             return juce::ColourGradient (inner.withAlpha (alpha), xOf (juce::jmax (loHz, hp)), 0.0f,
@@ -372,8 +295,8 @@ public:
             g.reduceClipRegion (outClosed);
             g.setGradientFill (band (0.8f));
             g.fillRect (r);
-            g.setGradientFill (juce::ColourGradient (pal::glassBottom.withAlpha (0.0f), 0.0f, r.getY() + r.getHeight() * 0.3f,
-                                                     juce::Colour (0xe80a0b0e), 0.0f, r.getBottom(), false));
+            g.setGradientFill (juce::ColourGradient (pal::glassBottom.withAlpha (0.0f), 0.0f, top + plot.getHeight() * 0.25f,
+                                                     juce::Colour (0xf00a0b0e), 0.0f, bottom, false));
             g.fillRect (r);
         }
         const auto stroke = [] (float w) { return juce::PathStrokeType (w, juce::PathStrokeType::curved, juce::PathStrokeType::rounded); };
@@ -385,7 +308,7 @@ public:
         g.setGradientFill (band (1.0f));
         g.strokePath (outOpen, stroke (1.6f));
 
-        // markers: the model's band edges in white, its head bump in the colour of the zone
+        // markers: the model's band edges in white, its head bump in the colour of the zone; labels sit just above the axis
         const float dashes[] = { 2.0f, 4.0f };
         g.setFont (font (10.0f));
         juce::Rectangle<float> used;
@@ -394,10 +317,10 @@ public:
             if (f <= loHz || f >= hiHz)
                 return;
             const float x = xOf (f);
-            g.setColour (col.withAlpha (0.45f));
-            g.drawDashedLine ({ x, r.getY() + 20.0f, x, r.getBottom() }, dashes, 2, 1.0f);
-            auto lab = labelLeft ? juce::Rectangle<float> (x - 84.0f, r.getBottom() - 18.0f, 80.0f, 12.0f)
-                                 : juce::Rectangle<float> (x + 4.0f, r.getBottom() - 18.0f, 80.0f, 12.0f);
+            g.setColour (col.withAlpha (0.4f));
+            g.drawDashedLine ({ x, top, x, bottom }, dashes, 2, 1.0f);
+            auto lab = labelLeft ? juce::Rectangle<float> (x - 84.0f, bottom - 18.0f, 80.0f, 12.0f)
+                                 : juce::Rectangle<float> (x + 4.0f, bottom - 18.0f, 80.0f, 12.0f);
             if (lab.intersects (used))
                 lab = lab.translated (0.0f, -14.0f);
             used = used.getUnion (lab);
@@ -407,11 +330,97 @@ public:
         marker (hp, juce::Colours::white, "HP " + hz (hp), false);
         marker (bump, outer, "BUMP " + hz (bump), false);
         marker (lp, juce::Colours::white, "LP " + hz (lp), true);
+
+        // axis: a hairline, then frequency labels (clamped so the end ones stay inside the glass)
+        g.setColour (juce::Colour (0x18ffffff));
+        g.fillRect (r.getX(), bottom, r.getWidth(), 1.0f);
+        g.setColour (juce::Colour (0x77ffffff));
+        g.setFont (font (10.0f));
+        const juce::Rectangle<float> axisRow (r.getX(), bottom + 1.0f, r.getWidth(), axisH - 1.0f);
+        for (auto [f, label] : { std::pair<float, const char*> { 20.0f, "20" }, { 50.0f, "50" }, { 100.0f, "100" }, { 200.0f, "200" },
+                                 { 500.0f, "500" }, { 1000.0f, "1k" }, { 2000.0f, "2k" }, { 5000.0f, "5k" }, { 10000.0f, "10k" } })
+        {
+            const float w = 30.0f;
+            const float x = juce::jlimit (r.getX() + 8.0f, r.getRight() - 8.0f - w, xOf (f) - w * 0.5f);
+            g.drawText (label, juce::Rectangle<float> (x, axisRow.getY(), w, axisRow.getHeight()), juce::Justification::centred);
+        }
+
+        // header: the model on the left, the legend on the right (input is the grey silhouette, output the lit curve)
+        const auto head = juce::Rectangle<float> (r.getX() + padX, r.getY(), r.getWidth() - padX * 2.0f, titleH);
+        g.setColour (pal::ink.withAlpha (0.85f));
+        g.setFont (font (11.5f, true, 0.12f));
+        g.drawText (modelName, head, juce::Justification::centredLeft);
+
+        const float ly = head.getCentreY();
+        float lx = head.getRight();
+        g.setFont (font (10.0f));
+        for (auto [text, isOut] : { std::pair<const char*, bool> { "OUT", true }, { "IN", false } })
+        {
+            const float tw = juce::GlyphArrangement::getStringWidth (g.getCurrentFont(), text);
+            lx -= tw;
+            g.setColour (pal::quiet);
+            g.drawText (text, juce::Rectangle<float> (lx, ly - 7.0f, tw, 14.0f), juce::Justification::centredRight);
+            lx -= 14.0f;
+            if (isOut)
+            {
+                g.setGradientFill (juce::ColourGradient (inner, lx, ly, outer, lx + 10.0f, ly, false));
+                g.fillRoundedRectangle (lx, ly - 1.5f, 10.0f, 3.0f, 1.5f);
+            }
+            else
+            {
+                g.setColour (juce::Colour (0xaac8ced8));
+                g.fillRoundedRectangle (lx, ly - 1.5f, 10.0f, 3.0f, 1.5f);
+            }
+            lx -= 16.0f;
+        }
+
+        // motion strip: three cells (name, then a row of lit segments in the warm pair), a hairline below it
+        {
+            const auto strip = motionStrip (r);
+            g.setColour (juce::Colour (0x14ffffff));
+            g.fillRect (r.getX() + padX, strip.getBottom() + 3.0f, r.getWidth() - padX * 2.0f, 1.0f);
+
+            const char* names[3] = { "WOW", "FLUTTER", "FAILURE" };
+            const float cellW = strip.getWidth() / 3.0f, labelW = 44.0f, gap = 2.0f;
+            const int segs = 8;
+            g.setFont (font (9.5f, false, 0.08f));
+            for (int i = 0; i < 3; ++i)
+            {
+                const auto cell = strip.withX (strip.getX() + cellW * (float) i).withWidth (cellW);
+                g.setColour (pal::quiet);
+                g.drawText (names[i], cell.withWidth (labelW), juce::Justification::centredLeft);
+
+                const float x0 = cell.getX() + labelW, x1 = cell.getRight() - (i < 2 ? 10.0f : 0.0f);
+                const float segW = (x1 - x0 - gap * (float) (segs - 1)) / (float) segs;
+                const float lit = std::pow (juce::jlimit (0.0f, 1.0f, motion[(size_t) i]), 0.6f) * (float) segs; // a gentle curve so small motion still shows
+                for (int k = 0; k < segs; ++k)
+                {
+                    const auto seg = juce::Rectangle<float> (x0 + (segW + gap) * (float) k, cell.getCentreY() - 3.0f, segW, 6.0f);
+                    const float amount = juce::jlimit (0.0f, 1.0f, lit - (float) k);
+                    const auto col = pal::tickLow.interpolatedWith (pal::tickHigh, (float) k / (float) (segs - 1));
+                    if (amount > 0.0f)
+                    {
+                        g.setColour (col.withAlpha (0.20f * amount));
+                        g.fillRoundedRectangle (seg.expanded (2.0f), 3.0f);
+                    }
+                    g.setColour (juce::Colours::white.withAlpha (0.10f));
+                    g.fillRoundedRectangle (seg, 1.5f);
+                    if (amount > 0.0f)
+                    {
+                        g.setColour (col.withAlpha (amount));
+                        g.fillRoundedRectangle (seg, 1.5f);
+                    }
+                }
+            }
+        }
     }
 
 private:
     static constexpr int order = 13, fftSize = 1 << order, numPoints = 160;
     static constexpr float loHz = 20.0f, hiHz = 20000.0f, floorDb = -90.0f;
+    static constexpr float titleH = 36.0f, motionH = 24.0f; // the header: a title row, then the motion strip
+
+    static juce::Rectangle<float> motionStrip (juce::Rectangle<float> r) { return { r.getX() + 16.0f, r.getY() + titleH, r.getWidth() - 32.0f, motionH }; }
     using Curve = std::array<float, (size_t) numPoints>;
 
     static juce::String hz (float f) { return f >= 1000.0f ? juce::String (f / 1000.0f, f >= 10000.0f ? 0 : 1) + " kHz" : juce::String (juce::roundToInt (f)) + " Hz"; }
@@ -458,12 +467,12 @@ private:
     }
 
     // Midpoint quadratics: smooth, and never overshoot the data.
-    static void buildPath (const Curve& c, juce::Rectangle<float> r, float top, juce::Path* open, juce::Path* closed)
+    static void buildPath (const Curve& c, juce::Rectangle<float> r, float top, float bottom, juce::Path* open, juce::Path* closed)
     {
         auto pt = [&] (int k)
         {
             return juce::Point<float> (r.getX() + r.getWidth() * (float) k / (float) (numPoints - 1),
-                                       top + -c[(size_t) k] / -floorDb * (r.getBottom() - top));
+                                       top + -c[(size_t) k] / -floorDb * (bottom - top));
         };
         juce::Path p;
         auto prev = pt (0);
@@ -497,6 +506,8 @@ private:
     int quietFrames = 0;
     bool asleep = false;
     float hp = 40.0f, lp = 12000.0f, bump = 100.0f, colourT = 0.5f;
+    juce::String modelName;
+    std::array<float, 3> motion {};
 };
 } // namespace
 
@@ -526,8 +537,26 @@ public:
         setupPill (spread, "spread", "SPREAD");
         setupPill (match, "match", "AUTO GAIN");
         setupPill (bypass, "bypass", "BYPASS");
+        setupPill (hysteresis, "hysteresis", "HYST");
 
-        addAndMakeVisible (orb);
+        // Quality cycles HQ OFF -> 2X -> 4X (it is a three-way choice, so it is a pill that cycles rather than a toggle).
+        // The hysteresis model is capped at 2x, so 4X is skipped while it is on.
+        quality.setClickingTogglesState (false);
+        quality.setMouseCursor (juce::MouseCursor::PointingHandCursor);
+        addAndMakeVisible (quality);
+        quality.onClick = [this]
+        {
+            int next = (qualityValue + 1) % 3;
+            if (hysteresis.getToggleState() && next == 2) next = 0;
+            qualityAttach.setValueAsCompleteGesture ((float) next);
+        };
+        qualityAttach.sendInitialUpdate();
+        hysteresis.onClick = [this]
+        {
+            if (hysteresis.getToggleState() && qualityValue == 2)
+                qualityAttach.setValueAsCompleteGesture (1.0f);
+        };
+
         addAndMakeVisible (spectrum);
         spectrum.setModel (tape::models[currentModel()]);
 
@@ -545,7 +574,8 @@ public:
     {
         // pills, right-aligned in the bar with a 16 px inset and 8 px gaps
         int x = designW - 16;
-        for (auto [b, w] : { std::pair<juce::ToggleButton*, int> { &bypass, 96 }, { &match, 122 }, { &spread, 96 }, { &cyber, 86 }, { &hot, 70 } })
+        for (auto [b, w] : { std::pair<juce::ToggleButton*, int> { &bypass, 88 }, { &match, 112 }, { &spread, 84 }, { &cyber, 76 },
+                             { &hot, 62 }, { &hysteresis, 70 }, { &quality, 84 } })
         {
             x -= w;
             b->setBounds (x, (barH - 28) / 2, w, 28);
@@ -561,7 +591,6 @@ public:
                 placeKnob (*small[side][i], knobStack (cells[(size_t) i + 1], false), smallNameH);
         }
 
-        orb.setBounds (wellArea());
         spectrum.setBounds (displayArea());
     }
 
@@ -575,7 +604,7 @@ public:
         const auto foot = footerArea().reduced (24, 0).toFloat();
         g.setColour (pal::quiet);
         g.setFont (font (10.5f, false, 0.1f));
-        g.drawText ("V" JucePlugin_VersionString, foot, juce::Justification::centredLeft);
+        g.drawText ("V" + juce::String (JucePlugin_VersionString).upToLastOccurrenceOf (".", false, false), foot, juce::Justification::centredLeft);
         g.drawText (footerText, foot, juce::Justification::centredRight);
     }
 
@@ -616,8 +645,8 @@ private:
     }
 
     static juce::Rectangle<int> centreArea() { return { colW + gutter, barH + gutter, designW - colW * 2 - gutter * 2, designH - barH - footH - gutter * 2 }; }
-    static juce::Rectangle<int> displayArea() { return centreArea().removeFromBottom (150); }
-    static juce::Rectangle<int> wellArea() { auto c = centreArea(); c.removeFromBottom (150 + gutter); return c; }
+    static juce::Rectangle<int> wellArea() { return centreArea(); }           // the recessed bezel
+    static juce::Rectangle<int> displayArea() { return wellArea().reduced (3); } // the glass inside it
     static juce::Rectangle<int> footerArea() { return { 0, designH - footH, designW, footH }; }
 
     void placeKnob (juce::Slider& s, juce::Rectangle<int> stack, int nameH)
@@ -655,29 +684,23 @@ private:
         g.setColour (pal::seamLight);
         g.fillRect (0, designH - footH + 1, designW, 1);
 
-        // wordmark: BRECHT in white, BLEED in the accent, then the descriptor
-        const auto wf = font (21.0f, true, 0.28f);
-        const juce::String w1 = "BRECHT ", w2 = "BLEED";
-        const float x1 = 24.0f, x2 = x1 + juce::GlyphArrangement::getStringWidth (wf, w1);
-        const float x3 = x2 + juce::GlyphArrangement::getStringWidth (wf, w2) + 18.0f;
-        g.setFont (wf);
-        g.setColour (juce::Colours::white);
-        g.drawText (w1, juce::Rectangle<float> (x1, 0.0f, x2 - x1 + 10.0f, (float) barH), juce::Justification::centredLeft);
-        g.setColour (pal::accent);
-        g.drawText (w2, juce::Rectangle<float> (x2, 0.0f, x3 - x2, (float) barH), juce::Justification::centredLeft);
-        g.setFont (font (10.5f, false, 0.2f));
-        g.setColour (juce::Colours::white.withAlpha (0.4f));
-        g.drawText ("TAPE LOSS", juce::Rectangle<float> (x3, 1.0f, 200.0f, (float) barH), juce::Justification::centredLeft);
+        // logo (reel glyph + BRECHT BLEED, transparent PNG from Assets/): as tall as the bar allows (48 px), or as the
+        // space left of the pills allows
+        const auto logo = juce::ImageCache::getFromMemory (BinaryData::logo_png, BinaryData::logo_pngSize);
+        const float logoX = 14.0f, pillsLeft = (float) quality.getX() - 14.0f;
+        const float aspect = (float) logo.getWidth() / (float) juce::jmax (1, logo.getHeight());
+        const float logoH = juce::jmin (48.0f, (pillsLeft - logoX) / aspect);
+        const juce::Rectangle<float> logoArea (logoX, ((float) barH - logoH) * 0.5f, logoH * aspect, logoH);
+        g.setImageResamplingQuality (juce::Graphics::highResamplingQuality);
+        g.setOpacity (1.0f); // images are drawn at the current colour's alpha, and the last colour was a faint seam
+        g.drawImage (logo, logoArea);
 
-        // recessed well for the orb
+        // recessed well for the spectrum glass
         const auto wr = wellArea().toFloat();
         g.setColour (juce::Colour (0xff15171c));
         g.fillRoundedRectangle (wr, 22.0f);
         g.setGradientFill (juce::ColourGradient (juce::Colour (0xa0000000), wr.getTopLeft(), juce::Colour (0x1affffff), wr.getBottomRight(), false));
         g.drawRoundedRectangle (wr.reduced (1.0f), 22.0f, 2.0f);
-        g.setGradientFill (juce::ColourGradient (juce::Colour (0x50000000), wr.getCentreX(), wr.getY(),
-                                                 juce::Colours::transparentBlack, wr.getCentreX(), wr.getY() + 34.0f, false));
-        g.fillRoundedRectangle (wr.reduced (2.0f), 22.0f);
 
         // knob names
         const char* names[2][4] = { { "SATURATE", "MODEL", "NOISE", "BLEND" }, { "WOW", "FLUTTER", "FAILURE", "OUTPUT" } };
@@ -697,15 +720,10 @@ private:
 
     // ---- live parts -------------------------------------------------------------------------------
 
-    // 30 Hz: feeds the orb and spectrum, and refreshes the footer at 10 Hz.
+    // 30 Hz: feeds the spectrum, and refreshes the footer at 10 Hz.
     void timerCallback() override
     {
         auto& e = proc.engine;
-
-        // output level for the glow: -60..-6 dB to 0..1, instant rise and a VU-like fall
-        const float db = juce::jmax (e.outLevelDb[0].load(), e.outLevelDb[1].load());
-        const float target = juce::jlimit (0.0f, 1.0f, (db + 60.0f) / 54.0f);
-        level = target > level ? target : level * 0.92f + target * 0.08f;
 
         const int m = currentModel();
         if (m != lastModel)
@@ -715,16 +733,13 @@ private:
         }
 
         const float colourT = 1.0f - (float) saturate.getValue(); // clean = cool, driven = warm
-        Orb::State s;
-        s.level = level;
-        s.second = e.wowMeter.load();
-        s.rings[0] = e.flutterMeter.load();
-        s.rings[1] = e.wowMeter.load();
-        s.rings[2] = e.failureMeter.load();
-        s.colourT = colourT;
-        s.value = juce::String (juce::roundToInt (saturate.getValue() * 100.0)) + "%";
-        s.model = tape::models[m].name;
-        orb.show (s);
+
+        // the motion meters jump around per block, so smooth them: quick to rise, slower to fall
+        const float raw[3] = { e.wowMeter.load(), e.flutterMeter.load(), e.failureMeter.load() };
+        for (int i = 0; i < 3; ++i)
+            motion[(size_t) i] = raw[i] > motion[(size_t) i] ? motion[(size_t) i] + (raw[i] - motion[(size_t) i]) * 0.5f
+                                                             : motion[(size_t) i] * 0.9f + raw[i] * 0.1f;
+        spectrum.setMotion (motion[0], motion[1], motion[2]);
 
         spectrum.setColourT (colourT);
         spectrum.tick (proc.inScope, proc.outScope, proc.getSampleRate());
@@ -776,11 +791,19 @@ private:
     juce::Image staticLayer;
 
     juce::Slider saturate, model, noise, blend, wow, flutter, failure, output;
-    juce::ToggleButton hot, cyber, spread, match, bypass;
-    Orb orb;
+    juce::ToggleButton hot, cyber, spread, match, bypass, hysteresis, quality;
+    int qualityValue = 0; // the Quality choice parameter: 0 = ADAA only, 1 = 2x, 2 = 4x
+    juce::ParameterAttachment qualityAttach { *proc.apvts.getParameter ("quality"), [this] (float v)
+    {
+        qualityValue = juce::jlimit (0, 2, juce::roundToInt (v));
+        static const char* names[] = { "HQ OFF", "HQ 2X", "HQ 4X" };
+        quality.setButtonText (names[qualityValue]);
+        quality.setToggleState (qualityValue > 0, juce::dontSendNotification); // the pill's LED is lit while oversampling
+    } };
     Spectrum spectrum;
 
-    float level = 0.0f, peak = 0.0f;
+    float peak = 0.0f;
+    std::array<float, 3> motion {};
     int lastModel = -1;
     juce::uint32 tick = 0;
     bool lastBypass = false;
@@ -798,9 +821,7 @@ TapeEditor::TapeEditor (TapeProcessor& p)
     addAndMakeVisible (*content);
     content->setBounds (0, 0, designW, designH);
 
-    setResizable (true, true);
-    setResizeLimits (600, 387, 1800, 1160);
-    getConstrainer()->setFixedAspectRatio ((double) designW / (double) designH);
+    setResizable (false, false); // fixed size: the artwork is drawn for exactly this canvas
     setSize (designW, designH);
 }
 

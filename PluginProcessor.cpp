@@ -43,6 +43,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout TapeProcessor::createLayout(
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { "cyber", 1 }, "Cyber", false));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { "spread", 1 }, "Spread", false));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { "match", 1 }, "Match", true));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "quality", 1 }, "Quality",
+                                                        juce::StringArray { "Standard", "High 2x", "Ultra 4x" }, 0));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { "hysteresis", 1 }, "Hysteresis", false));
     layout.add (std::make_unique<AudioParameterBool> (ParameterID { "bypass", 1 }, "Bypass", false));
     layout.add (std::make_unique<AudioParameterFloat> (ParameterID { "output", 1 }, "Output",
                                                        juce::NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f, decibels));
@@ -68,6 +71,8 @@ TapeProcessor::TapeProcessor()
     spread = apvts.getRawParameterValue ("spread");
     bypass = apvts.getRawParameterValue ("bypass");
     match = apvts.getRawParameterValue ("match");
+    quality = apvts.getRawParameterValue ("quality");
+    hysteresis = apvts.getRawParameterValue ("hysteresis");
 }
 
 void TapeProcessor::prepareToPlay (double sampleRate, int)
@@ -105,6 +110,8 @@ void TapeProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBu
     p.spread = spread->load() > 0.5f;
     p.bypass = bypass->load() > 0.5f;
     p.match = match->load() > 0.5f;
+    p.quality = (int) quality->load();
+    p.hysteresis = hysteresis->load() > 0.5f;
 
     const bool scope = scopeActive.load (std::memory_order_relaxed);
     const int scopeChannels = juce::jmin (getTotalNumInputChannels(), buffer.getNumChannels());

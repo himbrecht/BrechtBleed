@@ -69,8 +69,9 @@ void Engine::prepare (double sampleRate)
     fs = sampleRate;
     model = -1;      // forces the model filters to be redesigned on the next block
     shelfSat = -1.0f;
-    lastSat = lastInG = -1.0f;
+    lastSat = lastInG = lastHy = -1.0f;
     snapSmoothers = true;
+    satStage.prepare (fs);
     humOsc.prepare (fs, humHz, 0.0);
 
     for (int c = 0; c < 2; ++c)
@@ -91,13 +92,12 @@ void Engine::prepare (double sampleRate)
         s.failHp1.highpass (fs, failureLowCutHz, 0.707);
         s.failHp2.highpass (fs, failureLowCutHz, 0.707);
 
-        s.sat = {};
         s.vuEnergy = 0;
         s.hold = 0;
         s.srPhase = 0;
     }
 
-    for (auto* s : { &wowS, &flutS, &satS, &failS, &blendS, &outS, &inS, &hissS, &humS, &bypassS, &matchS, &spreadS })
+    for (auto* s : { &wowS, &flutS, &satS, &failS, &blendS, &outS, &inS, &hissS, &humS, &bypassS, &matchS, &spreadS, &hystS })
         s->reset (fs, 0.03); // 30 ms ramps: no zipper noise, and switches crossfade instead of clicking
 
     inEnergy = outEnergy = 0;
@@ -115,7 +115,6 @@ void Engine::applyModel()
         s.tilt.highShelf (fs, 6000.0, m.tiltDb);
         s.hissLp.lowpass (fs, juce::jmin (m.lp * 0.9f, 10000.0f), 0.707);
     }
-    lastSat = -1.0f; // the bias is per model, so the saturator settings need recomputing
 }
 
 // Record pre-emphasis and playback de-emphasis: highs saturate first, like real tape.
@@ -129,13 +128,33 @@ void Engine::updateShelves()
     }
 }
 
+// Clears every piece of audio state without allocating: what a host expects on a transport stop or after a glitch.
+void Engine::reset()
+{
+    for (auto& s : ch)
+    {
+        std::fill (s.dl.buf.begin(), s.dl.buf.end(), 0.0f);
+        std::fill (s.nz.buf.begin(), s.nz.buf.end(), 0.0f);
+        s.dl.w = s.nz.w = 0;
+        for (auto* f : { &s.hp, &s.lp, &s.bump, &s.tilt, &s.pre, &s.de, &s.hissLp, &s.cyberLp, &s.failHp1, &s.failHp2 })
+            f->reset();
+        s.vuEnergy = 0;
+        s.hold = 0;
+        s.srPhase = 0;
+    }
+    satStage.reset();
+    inEnergy = outEnergy = 0;
+    matchGain = 1.0f;
+    snapSmoothers = true;
+}
+
 void Engine::process (juce::AudioBuffer<float>& buf, const Params& p)
 {
     const int nCh = juce::jmin (buf.getNumChannels(), 2);
     const int n = buf.getNumSamples();
     if (nCh == 0 || n == 0) return;
 
-    // ---- per-block work: filter redesigns and smoother targets -------------------------------------
+    // ---- per-block work: filter redesigns, saturation path and smoother targets --------------------
 
     if (p.model != model)
     {
@@ -150,6 +169,11 @@ void Engine::process (juce::AudioBuffer<float>& buf, const Params& p)
     }
 
     const auto& m = models[model];
+
+    // Hysteresis costs 3 to 13 times what tanh does, so it is capped at 2x oversampling. A change of path is
+    // crossfaded inside the stage (the old path keeps running for 10 ms), so switching is click-free.
+    const int quality = juce::jlimit (0, kNumQualities - 1, p.quality);
+    satStage.select (p.hysteresis ? juce::jmin (quality, 1) : quality, p.hysteresis);
 
     auto aim = [snap = snapSmoothers] (Smoother& s, float v)
     {
@@ -167,9 +191,12 @@ void Engine::process (juce::AudioBuffer<float>& buf, const Params& p)
     aim (bypassS, p.bypass ? 1.0f : 0.0f);
     aim (matchS, p.match ? 1.0f : 0.0f);
     aim (spreadS, p.spread ? 1.0f : 0.0f);
+    aim (hystS, p.hysteresis ? 1.0f : 0.0f);
     snapSmoothers = false;
 
     const float msToSamples = 0.001f * (float) fs;
+    // The wet path's resting delay. (The saturation stage adds its own 0 to 35 samples of oversampling latency on top,
+    // far less than this, so Standard sounds exactly as it always did and nothing extra is reported to the host.)
     const float centre = centreMs * msToSamples;
     const float maxDelay = (float) ch[0].dl.mask - 4.0f;
     const float wowDepth = wowDepthMs * m.wowScale * msToSamples;
@@ -181,141 +208,182 @@ void Engine::process (juce::AudioBuffer<float>& buf, const Params& p)
     const float gainK = 1.0f - std::exp (-1.0f / (0.1f * (float) fs)); // match gain: 100 ms smoothing
     const double vuK = 1.0 / (0.065 * fs);                              // VU ballistics: ~300 ms to full deflection
 
-    float* d[2] = { buf.getWritePointer (0), nCh > 1 ? buf.getWritePointer (1) : nullptr };
+    // what the saturation stage is asked for, once per chunk (the stage smooths drive and bias itself)
+    SatSettings satSettings;
+    satSettings.saturate = p.saturate;
+    satSettings.drive = 1.0f + 14.0f * p.saturate * p.saturate;
+    satSettings.bias = m.bias * (0.4f + p.saturate);
+
     float blockPeak = 0.0f;
     float blockFailure = 0.0f;
     const float snagToMeter = 1.0f / (5.0f * msToSamples); // a full 5 ms snag reads as 1
 
     Modulator::Out mo[2];
     Failure::Out fo[2];
+    auto& sc = scratch;
 
-    // ---- per-sample loop ---------------------------------------------------------------------------
-
-    for (int i = 0; i < n; ++i)
+    // The host block is processed in chunks the saturation stage can take. Each chunk runs in two passes around it:
+    // pass 1 is everything before the saturator (tape motion, noise, pre-emphasis), pass 2 everything after it.
+    for (int off = 0; off < n; off += kMaxChunk)
     {
-        const float wow = wowS.getNextValue();
-        const float flut = flutS.getNextValue();
-        const float sat = satS.getNextValue();
-        const float fail = failS.getNextValue();
-        const float blend = blendS.getNextValue();
-        const float outG = outS.getNextValue();
-        const float inG = inS.getNextValue();
-        const float hissG = hissS.getNextValue();
-        const float humG = humS.getNextValue();
-        const float byp = bypassS.getNextValue();
-        const float matchOn = matchS.getNextValue();
-        const float sp = nCh > 1 ? spreadS.getNextValue() : 0.0f;
+        const int len = juce::jmin (kMaxChunk, n - off);
+        float* d[2] = { buf.getWritePointer (0) + off, nCh > 1 ? buf.getWritePointer (1) + off : nullptr };
 
-        // Saturator settings. pow, sqrt and tanh are only paid for while Saturate or Hot is moving.
-        if (sat != lastSat || inG != lastInG)
+        // ---- pass 1 --------------------------------------------------------------------------------
+
+        for (int i = 0; i < len; ++i)
         {
-            lastSat = sat;
-            lastInG = inG;
-            drive = 1.0f + 14.0f * sat * sat;
-            comp = std::pow (drive, -0.4f) / std::sqrt (inG); // make-up gain: keeps the level roughly steady
-            bias = m.bias * (0.4f + sat);
-            biasDc = std::tanh (bias);                        // the DC the bias adds, removed after the saturator
-        }
+            const float wow = wowS.getNextValue();
+            const float flut = flutS.getNextValue();
+            const float sat = satS.getNextValue();
+            const float fail = failS.getNextValue();
+            const float blend = blendS.getNextValue();
+            const float outG = outS.getNextValue();
+            const float inG = inS.getNextValue();
+            const float hissG = hissS.getNextValue();
+            const float humG = humS.getNextValue();
+            const float byp = bypassS.getNextValue();
+            const float matchOn = matchS.getNextValue();
+            const float sp = nCh > 1 ? spreadS.getNextValue() : 0.0f;
 
-        // Mains hum: fundamental plus 2nd and 3rd harmonics, from one oscillator via multiple-angle identities.
-        float hum = 0.0f;
-        if (humG > 0.0001f)
-        {
-            const float s1 = (float) humOsc.s, c1 = (float) humOsc.c;
-            hum = (s1 + 0.5f * (2.0f * s1 * c1) + 0.25f * (s1 * (3.0f - 4.0f * s1 * s1))) * humAmp * humG;
-            humOsc.advance();
-        }
-
-        // Tape motion and failure events. With Spread off both channels share channel 1's transport, so
-        // channel 2's generators are not run at all. Spread crossfades channel 2 over to its own.
-        mo[0] = ch[0].mod.next();
-        fo[0] = ch[0].fail.next (fail);
-        if (sp > 0.0f)
-        {
-            mo[1] = ch[1].mod.next();
-            fo[1] = ch[1].fail.next (fail);
-            mo[1].wow = mo[0].wow + sp * (mo[1].wow - mo[0].wow);
-            mo[1].flut = mo[0].flut + sp * (mo[1].flut - mo[0].flut);
-            fo[1].gain = fo[0].gain + sp * (fo[1].gain - fo[0].gain);
-            fo[1].delay = fo[0].delay + sp * (fo[1].delay - fo[0].delay);
-            fo[1].add = fo[0].add + sp * (fo[1].add - fo[0].add);
-        }
-        else
-        {
-            mo[1] = mo[0];
-            fo[1] = fo[0];
-        }
-        blockFailure = juce::jmax (blockFailure, (1.0f - fo[0].gain) * 2.0f + std::abs (fo[0].add) * 12.0f
-                                                     + fo[0].delay * snagToMeter);
-        const float pan = sp * juce::jlimit (-0.6f, 0.6f, 0.35f * mo[0].wow); // Spread: slow auto-pan following the wow
-
-        // Loudness match: gain that makes the mix as loud as the dry input, applied one sample late.
-        const float mg = 1.0f + matchOn * (matchGain - 1.0f);
-        double dryPow = 0, mixPow = 0;
-
-        for (int c = 0; c < nCh; ++c)
-        {
-            auto& s = ch[c];
-            const float dry = d[c][i];
-
-            // The tape: write the input, read it back at a point that wanders with wow, flutter and snags.
-            s.dl.push (dry * inG);
-            const float dly = juce::jlimit (1.0f, maxDelay,
-                                            centre + (c == 0 ? -spreadOffset : spreadOffset) * sp
-                                                   + mo[c].wow * wowDepth * wow
-                                                   + mo[c].flut * flutDepth * flut
-                                                   + fo[c].delay);
-            float y = s.dl.read (dly);
-            y *= 1.0f + 0.12f * flut * m.flutScale * mo[c].flut; // flutter also shakes the level a little
-
-            // Magnetic saturation between pre- and de-emphasis.
-            y = s.pre.process (y);
-            y = s.sat.process (y * drive + bias) - biasDc;
-            y = s.de.process (y * comp);
-
-            // Tape model EQ.
-            y = s.hp.process (y);
-            y = s.lp.process (y);
-            y = s.bump.process (y);
-            y = s.tilt.process (y);
-
-            // Hiss, hum and the failure crackle are "on the tape": they run through the same wow, flutter and
-            // snag motion as the audio (a delay line read at the same moving position, plus the same flutter
-            // tremolo and a slow wow swell), so the noise floor warbles even when nothing is playing.
-            const float hiss = hissG > 0.0f ? s.hissLp.process (s.noise.bi()) * hissAmp * hissG : 0.0f;
-            s.nz.push (hiss + hum + s.failHp2.process (s.failHp1.process (fo[c].add)));
-            const float noiseAm = juce::jmax (0.0f, 1.0f + 0.25f * flut * m.flutScale * mo[c].flut
-                                                          + 0.15f * wow * m.wowScale * mo[c].wow);
-            y = (y + s.nz.read (dly) * noiseAm) * fo[c].gain; // fo.gain = failure volume drops
-            y *= c == 0 ? 1.0f + pan : 1.0f - pan;
-
-            // Cyber: sample-and-hold at 11 kHz with no anti-alias filter in front (the aliasing is the point),
-            // then a low-pass to take the edge off the steps.
-            if (p.cyber)
+            // Make-up gain after the saturator. pow and sqrt are only paid for while Saturate or Hot is moving.
+            const float hy = hystS.getNextValue(); // 0 = tanh, 1 = hysteresis; ramps with the 10 ms path crossfade
+            if (sat != lastSat || inG != lastInG || hy != lastHy)
             {
-                s.srPhase += cyberInc;
-                if (s.srPhase >= 1.0) { s.srPhase -= 1.0; s.hold = y; }
-                y = s.cyberLp.process (s.hold);
+                lastSat = sat;
+                lastInG = inG;
+                lastHy = hy;
+                drive = 1.0f + 14.0f * sat * sat;
+                // tanh is bounded by 1, so its level falls with drive; the hysteresis path is already level-calibrated
+                comp = juce::jmap (hy, std::pow (drive, -0.4f), 1.0f) / std::sqrt (inG);
             }
 
-            const float mix = dry * (1.0f - blend) + y * blend;
-            dryPow += (double) dry * dry;
-            mixPow += (double) mix * mix;
+            // Mains hum: fundamental plus 2nd and 3rd harmonics, from one oscillator via multiple-angle identities.
+            float hum = 0.0f;
+            if (humG > 0.0001f)
+            {
+                const float s1 = (float) humOsc.s, c1 = (float) humOsc.c;
+                hum = (s1 + 0.5f * (2.0f * s1 * c1) + 0.25f * (s1 * (3.0f - 4.0f * s1 * s1))) * humAmp * humG;
+                humOsc.advance();
+            }
 
-            // Bypass crossfades to the untouched input, skipping match and output gain.
-            const float out = (mix * mg * outG) * (1.0f - byp) + dry * byp;
-            d[c][i] = out;
-            s.vuEnergy += vuK * ((double) out * out - s.vuEnergy);
-            blockPeak = juce::jmax (blockPeak, std::abs (out));
+            // Tape motion and failure events. With Spread off both channels share channel 1's transport, so
+            // channel 2's generators are not run at all. Spread crossfades channel 2 over to its own.
+            mo[0] = ch[0].mod.next();
+            fo[0] = ch[0].fail.next (fail);
+            if (sp > 0.0f)
+            {
+                mo[1] = ch[1].mod.next();
+                fo[1] = ch[1].fail.next (fail);
+                mo[1].wow = mo[0].wow + sp * (mo[1].wow - mo[0].wow);
+                mo[1].flut = mo[0].flut + sp * (mo[1].flut - mo[0].flut);
+                fo[1].gain = fo[0].gain + sp * (fo[1].gain - fo[0].gain);
+                fo[1].delay = fo[0].delay + sp * (fo[1].delay - fo[0].delay);
+                fo[1].add = fo[0].add + sp * (fo[1].add - fo[0].add);
+            }
+            else
+            {
+                mo[1] = mo[0];
+                fo[1] = fo[0];
+            }
+            blockFailure = juce::jmax (blockFailure, (1.0f - fo[0].gain) * 2.0f + std::abs (fo[0].add) * 12.0f
+                                                         + fo[0].delay * snagToMeter);
+            const float pan = sp * juce::jlimit (-0.6f, 0.6f, 0.35f * mo[0].wow); // Spread: slow auto-pan following the wow
+
+            const auto si = (size_t) i;
+            sc.comp[si] = comp;
+            sc.blend[si] = blend;
+            sc.byp[si] = byp;
+            sc.outG[si] = outG;
+            sc.matchOn[si] = matchOn;
+
+            for (int c = 0; c < nCh; ++c)
+            {
+                auto& s = ch[c];
+                const float in = d[c][i];
+                const float dry = std::isfinite (in) ? in : 0.0f; // a NaN or Inf from the host never gets in
+                sc.dry[c][si] = dry;
+
+                // The tape: write the input, read it back at a point that wanders with wow, flutter and snags.
+                s.dl.push (dry * inG);
+                const float dly = juce::jlimit (1.0f, maxDelay,
+                                                centre + (c == 0 ? -spreadOffset : spreadOffset) * sp
+                                                       + mo[c].wow * wowDepth * wow
+                                                       + mo[c].flut * flutDepth * flut
+                                                       + fo[c].delay);
+                float y = s.dl.read (dly);
+                y *= 1.0f + 0.12f * flut * m.flutScale * mo[c].flut; // flutter also shakes the level a little
+                sc.sIn[c][si] = s.pre.process (y);                   // pre-emphasis: highs reach the saturator hotter
+
+                // Hiss, hum and the failure crackle are "on the tape": they run through the same wow, flutter and
+                // snag motion as the audio (a delay line read at the same moving position, plus the same flutter
+                // tremolo and a slow wow swell), so the noise floor warbles even when nothing is playing.
+                const float hiss = hissG > 0.0f ? s.hissLp.process (s.noise.bi()) * hissAmp * hissG : 0.0f;
+                s.nz.push (hiss + hum + s.failHp2.process (s.failHp1.process (fo[c].add)));
+                const float noiseAm = juce::jmax (0.0f, 1.0f + 0.25f * flut * m.flutScale * mo[c].flut
+                                                              + 0.15f * wow * m.wowScale * mo[c].wow);
+                sc.noise[c][si] = s.nz.read (dly) * noiseAm;
+                sc.gain[c][si] = fo[c].gain * (c == 0 ? 1.0f + pan : 1.0f - pan); // failure drops and the Spread pan
+            }
         }
 
-        // Loudness match followers. Below the gate the target is unity, so silence is never boosted.
-        inEnergy += followK * (dryPow / nCh - inEnergy);
-        outEnergy += followK * (mixPow / nCh - outEnergy);
-        const float target = inEnergy > gateEnergy
-                                 ? juce::jlimit (0.125f, 8.0f, (float) std::sqrt (inEnergy / (outEnergy + 1.0e-12)))
-                                 : 1.0f;
-        matchGain += gainK * (target - matchGain);
+        // ---- saturation, the whole chunk -------------------------------------------------------------
+
+        const float* satIn[2] = { sc.sIn[0].data(), sc.sIn[1].data() };
+        float* satOut[2] = { sc.sOut[0].data(), sc.sOut[1].data() };
+        satStage.process (satIn, satOut, nCh, len, satSettings);
+
+        // ---- pass 2 --------------------------------------------------------------------------------
+
+        for (int i = 0; i < len; ++i)
+        {
+            const auto si = (size_t) i;
+            const float mg = 1.0f + sc.matchOn[si] * (matchGain - 1.0f); // loudness match, applied one sample late
+            double dryPow = 0, mixPow = 0;
+
+            for (int c = 0; c < nCh; ++c)
+            {
+                auto& s = ch[c];
+                float y = s.de.process (sc.sOut[c][si] * sc.comp[si]); // de-emphasis puts the highs back
+
+                // Tape model EQ.
+                y = s.hp.process (y);
+                y = s.lp.process (y);
+                y = s.bump.process (y);
+                y = s.tilt.process (y);
+
+                y = (y + sc.noise[c][si]) * sc.gain[c][si];
+                if (! std::isfinite (y)) y = 0.0f; // belt and braces: nothing non-finite reaches the mix or the followers
+
+                // Cyber: sample-and-hold at 11 kHz with no anti-alias filter in front (the aliasing is the point),
+                // then a low-pass to take the edge off the steps.
+                if (p.cyber)
+                {
+                    s.srPhase += cyberInc;
+                    if (s.srPhase >= 1.0) { s.srPhase -= 1.0; s.hold = y; }
+                    y = s.cyberLp.process (s.hold);
+                }
+
+                const float dry = sc.dry[c][si];
+                const float mix = dry * (1.0f - sc.blend[si]) + y * sc.blend[si];
+                dryPow += (double) dry * dry;
+                mixPow += (double) mix * mix;
+
+                // Bypass crossfades to the untouched input, skipping match and output gain.
+                const float out = (mix * mg * sc.outG[si]) * (1.0f - sc.byp[si]) + dry * sc.byp[si];
+                d[c][i] = out;
+                s.vuEnergy += vuK * ((double) out * out - s.vuEnergy);
+                blockPeak = juce::jmax (blockPeak, std::abs (out));
+            }
+
+            // Loudness match followers. Below the gate the target is unity, so silence is never boosted.
+            inEnergy += followK * (dryPow / nCh - inEnergy);
+            outEnergy += followK * (mixPow / nCh - outEnergy);
+            const float target = inEnergy > gateEnergy
+                                     ? juce::jlimit (0.125f, 8.0f, (float) std::sqrt (inEnergy / (outEnergy + 1.0e-12)))
+                                     : 1.0f;
+            matchGain += gainK * (target - matchGain);
+        }
     }
 
     // ---- meters for the GUI, once per block --------------------------------------------------------

@@ -3,7 +3,8 @@
 // Signal flow per channel (see Engine::process):
 //
 //   input -> [Hot gain] -> tape delay line (read point moved by wow, flutter and failure snags)
-//         -> flutter tremolo -> pre-emphasis -> tanh saturation -> de-emphasis -> tape model EQ --+
+//         -> flutter tremolo -> pre-emphasis -> saturation (SaturationStage: tanh or hysteresis, ADAA,
+//            optional 2x / 4x oversampling) -> de-emphasis -> tape model EQ --+
 //                                                                                                |
 //   hiss + hum + failure crackle -> noise delay line (same moving read point) -> tremolo --------+
 //                                                                                                |
@@ -11,12 +12,17 @@
 //         -> loudness match -> output gain -> bypass crossfade -> output
 //
 // Everything here runs on the audio thread: no allocation, locks or system calls after prepare().
+// Bad input (NaN, Inf) is sanitised at the door and every filter wipes itself if it ever sees one, so a single bad
+// sample cannot silence the plugin; reset() clears all audio state on a transport stop.
 #pragma once
 
 #include <juce_audio_basics/juce_audio_basics.h>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <vector>
+
+#include "SaturationStage.h"
 
 namespace tape
 {
@@ -38,6 +44,8 @@ struct Params
     bool spread = false;    // independent tape motion per channel
     bool bypass = false;
     bool match = true;      // auto gain: output loudness follows input loudness
+    int quality = 0;        // saturation oversampling: 0 = ADAA only, 1 = 2x, 2 = 4x
+    bool hysteresis = false; // magnetic hysteresis model instead of tanh (capped at 2x oversampling)
 };
 
 // A tape machine voicing. The EQ values shape the tone; the scales say how unsteady its transport is.
@@ -77,6 +85,11 @@ struct Biquad
         const double y = b0 * in + z1;
         z1 = b1 * in - a1 * y + z2;
         z2 = b2 * in - a2 * y;
+        if (! (std::abs (y) < 1.0e30)) // NaN or runaway: wipe the state so one bad sample cannot poison the filter
+        {
+            z1 = z2 = 0;
+            return 0.0f;
+        }
         return (float) y;
     }
 
@@ -332,51 +345,14 @@ private:
     }
 };
 
-// tanh saturation with first-order antiderivative anti-aliasing: instead of tanh(x) it outputs the
-// average of tanh between the previous and current input, (F(x) - F(xPrev)) / (x - xPrev) with
-// F = log(cosh). That removes most of the aliasing a plain waveshaper would add, without oversampling.
-struct Saturator
-{
-    double xPrev = 0, fPrev = 0;
-    bool primed = false;    // false until the first sample, so there is no start-up step
-    bool fPrevValid = false; // fPrev is computed lazily: a steady input never needs it
-
-    static double logcosh (double x)
-    {
-        const double a = std::abs (x);
-        return a + std::log1p (std::exp (-2.0 * a)) - 0.6931471805599453; // overflow-safe form
-    }
-
-    float process (float xin)
-    {
-        const double x = xin;
-        if (! primed) { xPrev = x; primed = true; fPrevValid = false; }
-
-        const double dx = x - xPrev;
-        double y;
-        if (std::abs (dx) < 1.0e-5)
-        {
-            y = std::tanh (0.5 * (x + xPrev)); // the quotient is ill-conditioned here; use the midpoint
-            fPrevValid = false;
-        }
-        else
-        {
-            if (! fPrevValid) fPrev = logcosh (xPrev);
-            const double f = logcosh (x);
-            y = (f - fPrev) / dx;
-            fPrev = f;
-            fPrevValid = true;
-        }
-        xPrev = x;
-        return (float) y;
-    }
-};
-
 class Engine
 {
 public:
     // Call before playback and whenever the sample rate changes. Allocates; not for the audio thread.
     void prepare (double sampleRate);
+
+    // Clears all audio state without allocating (transport stop, host reset). Parameters are kept.
+    void reset();
 
     // Processes a mono or stereo buffer in place.
     void process (juce::AudioBuffer<float>& buffer, const Params& p);
@@ -397,7 +373,6 @@ private:
         Biquad hp, lp, bump, tilt; // tape model EQ
         Biquad pre, de;            // pre-/de-emphasis around the saturator
         Biquad hissLp, cyberLp, failHp1, failHp2;
-        Saturator sat;
         Modulator mod;
         Failure fail;
         Rng noise;
@@ -416,12 +391,22 @@ private:
     Osc humOsc;
     Chan ch[2];
 
-    // Saturator settings derived from Saturate and Hot. Recomputed only while those are moving.
-    float lastSat = -1.0f, lastInG = -1.0f;
-    float drive = 1.0f, comp = 1.0f, bias = 0.0f, biasDc = 0.0f;
+    // Saturation: the block-based stage, and the make-up gain derived from Saturate and Hot (recomputed only while
+    // those move).
+    SaturationStage satStage;
+    float lastSat = -1.0f, lastInG = -1.0f, lastHy = -1.0f;
+    float drive = 1.0f, comp = 1.0f;
+
+    // Per-chunk work buffers: the loop runs in two passes around the block-based saturation stage.
+    struct Scratch
+    {
+        std::array<float, kMaxChunk> dry[2], sIn[2], sOut[2], noise[2], gain[2];
+        std::array<float, kMaxChunk> comp, blend, byp, outG, matchOn;
+    };
+    Scratch scratch;
 
     using Smoother = juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear>;
-    Smoother wowS, flutS, satS, failS, blendS, outS, inS, hissS, humS, bypassS, matchS, spreadS;
+    Smoother wowS, flutS, satS, failS, blendS, outS, inS, hissS, humS, bypassS, matchS, spreadS, hystS;
 
     // Loudness match state: slow RMS followers on the dry input and the processed mix.
     double inEnergy = 0, outEnergy = 0;
