@@ -44,45 +44,6 @@ is applying at the moment. The footer shows the current auto-gain amount and the
 
 The window has a fixed size (900 x 580).
 
-## Building
-
-The plugin needs two things beside the project folder:
-
-- **JUCE.** CMake fetches JUCE 9.0.4 itself. The Projucer project uses the copy in `G:\Coding\Libraries\JUCE`.
-- **The DSP Framework** (header-only), in `G:\Coding\DSP Framework`. It provides the saturator, the oversampler and the
-  hysteresis model.
-
-### CMake
-
-Run these from the project folder (the one that holds `CMakeLists.txt`, one level above this file):
-
-```powershell
-cmake -S . -B build
-cmake --build build --config Release --target BrechtBleed_VST3
-```
-
-Use `BrechtBleed_Standalone` as the target for the Standalone build. The VST3 ends up in
-`build\BrechtBleed_artefacts\Release\VST3\Brecht Bleed.vst3` and is not copied anywhere automatically. If the DSP
-Framework lives somewhere else, add `-DDSP_FRAMEWORK_DIR=<path>` to the first command.
-
-### Projucer
-
-Open `BrechtBleed.jucer` in Projucer and save it (or run `Projucer.exe --resave BrechtBleed.jucer`) to generate
-`Builds\VisualStudio2026`, then build `BrechtBleed.sln` in Release. The CMake file and the `.jucer` keep separate lists of
-source files, so a new file has to be added to both.
-
-### Tests
-
-`EngineTest` is a console program that checks the engine without any audio hardware: timing, level, loudness matching,
-bad-input recovery, aliasing, click-free switching and more. It is part of the CMake build only:
-
-```powershell
-cmake --build build --config Release --target EngineTest
-build\EngineTest_artefacts\Release\EngineTest.exe
-```
-
-Add `--bench` to print the CPU cost of each quality and mode as a percentage of one core.
-
 ## Source files
 
 | File | Contents |
